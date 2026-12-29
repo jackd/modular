@@ -24,7 +24,7 @@ from std.random import randn_float64, random_ui64, seed
 
 from max.gpu.host import DeviceContext
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
-from layout import Idx, row_major
+from layout import Idx, TileTensor, row_major
 from layout._host_device_tile_tensor import HostDeviceTileTensor
 from nn.kv_cache_gather import kv_cache_gather_rows_ragged
 
@@ -39,6 +39,7 @@ def run_case[
     head_dim: Int,
     slots_per_page: Int,
     is_mla: Bool,
+    unaligned_offset: Int = 0,
 ](
     ctx: DeviceContext,
     row_counts: List[Int],
@@ -107,12 +108,17 @@ def run_case[
     slots.to_device()
 
     var out_layout = row_major(Int64(num_rows), Int64(num_slots), Idx[head_dim])
-    var gpu_out = HostDeviceTileTensor[dtype](out_layout, ctx)
+    var out_elems = num_rows * num_slots * head_dim + unaligned_offset
+    var gpu_out = HostDeviceTileTensor[dtype](row_major(Int64(out_elems)), ctx)
     _ = gpu_out.host_tensor().fill(0)
     gpu_out.to_device()
     # The CPU path writes host memory only.
-    var cpu_out = HostDeviceTileTensor[dtype](out_layout)
-    var cpu_host = cpu_out.host_tensor().fill(0)
+    var cpu_out = HostDeviceTileTensor[dtype](row_major(Int64(out_elems)))
+    _ = cpu_out.host_tensor().fill(0)
+    var cpu_host = TileTensor(
+        cpu_out.host_tensor().unsafe_ptr().unsafe_offset(unaligned_offset),
+        out_layout,
+    )
 
     comptime Collection = PagedKVCacheCollection[
         dtype,
@@ -143,7 +149,12 @@ def run_case[
     comptime for kv in range(kv_dim):
         comptime if kv == 0:
             kv_cache_gather_rows_ragged(
-                gpu_out.device_tensor(),
+                TileTensor(
+                    gpu_out.device_tensor()
+                    .unsafe_ptr()
+                    .unsafe_offset(unaligned_offset),
+                    out_layout,
+                ),
                 slots.device_tensor(),
                 offsets.device_tensor(),
                 device_collection.get_key_cache(LAYER),
@@ -158,7 +169,12 @@ def run_case[
             )
         else:
             kv_cache_gather_rows_ragged(
-                gpu_out.device_tensor(),
+                TileTensor(
+                    gpu_out.device_tensor()
+                    .unsafe_ptr()
+                    .unsafe_offset(unaligned_offset),
+                    out_layout,
+                ),
                 slots.device_tensor(),
                 offsets.device_tensor(),
                 device_collection.get_value_cache(LAYER),
@@ -174,7 +190,10 @@ def run_case[
         ctx.synchronize()
         gpu_out.to_host()
 
-        var gpu_host = gpu_out.host_tensor()
+        var gpu_host = TileTensor(
+            gpu_out.host_tensor().unsafe_ptr().unsafe_offset(unaligned_offset),
+            out_layout,
+        )
         for r in range(num_rows):
             var b = row_batch[r]
             for j in range(num_slots):
@@ -197,6 +216,10 @@ def main() raises:
     with DeviceContext() as ctx:
         # Compressed zone: 32 entries per page, addressed by entry.
         run_case[DType.bfloat16, 128, 32, True](ctx, [5, 3], [50, 10], 48)
+        # Unaligned output view (2B-aligned BF16, head_dim % simd_width == 0).
+        run_case[DType.bfloat16, 128, 32, True, unaligned_offset=1](
+            ctx, [5, 3], [50, 10], 48
+        )
         # Sliding-window latent: decode-like, one row per request.
         run_case[DType.bfloat16, 512, 128, True](
             ctx, [1, 1, 1], [300, 5, 130], 16

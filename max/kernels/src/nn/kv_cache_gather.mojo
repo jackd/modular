@@ -25,7 +25,8 @@ to indexing the block buffer by hand, on every target.
 """
 
 from std.sys import size_of
-from std.sys.info import simd_width_of
+from std.sys.info import align_of, simd_width_of
+from std.sys.intrinsics import assume
 
 from max.algorithm import elementwise
 from max.gpu.host import DeviceContext
@@ -84,27 +85,64 @@ def kv_cache_gather_rows_ragged[
     if num_rows == 0 or num_slots == 0:
         return
 
+    comptime simd_width = simd_width_of[cache_t.dtype, target=ctx.target]()
+
     # Same closure form as `kv_cache_store_ragged`: a KV cache view cannot be
     # captured by a unified closure yet.
-    def copy_row[width: Int, alignment: Int = 1](idx: Coord) {var}:
+    @inline(.always)
+    def copy_row_impl[
+        aligned: Bool, width: Int, alignment: Int = 1
+    ](idx: Coord) {var}:
         var r = Int(idx[0])
         var j = Int(idx[1])
         var d = Int(idx[2])
         var b = get_batch_from_row_offsets(row_offsets, r)
         var slot = Int(slots[r, j])
+        debug_assert(slot >= 0, "kv_cache_gather_rows_ragged: negative slot")
+        assume(slot >= 0)
+        # `elementwise` passes `alignment` in elements, whereas
+        # `TileTensor.store` expects bytes. Use explicit byte alignment on
+        # both paths so unaligned output views never emit misaligned vector
+        # stores.
+        comptime store_align = align_of[SIMD[dtype, width]]() if aligned else 1
         # `dtype == cache_t.dtype` is asserted above; the two are still
         # distinct symbols to the type checker.
-        output.store[alignment=alignment](
+        output.store[alignment=store_align](
             (r, j, d),
             rebind[SIMD[dtype, width]](cache.load[width=width](b, 0, slot, d)),
         )
 
-    comptime simd_width = simd_width_of[cache_t.dtype, target=ctx.target]()
+    @inline(.always)
+    def copy_row_aligned[width: Int, alignment: Int = 1](idx: Coord) {var}:
+        copy_row_impl[True, width, alignment](idx)
 
-    elementwise[
-        simd_width,
-        _trace_description="kv_cache_gather_rows_ragged",
-    ](copy_row, Coord(num_rows, num_slots, head_dim), ctx)
+    @inline(.always)
+    def copy_row_unaligned[width: Int, alignment: Int = 1](idx: Coord) {var}:
+        copy_row_impl[False, width, alignment](idx)
+
+    comptime if head_dim % simd_width == 0:
+        var aligned_stores = (
+            Int(output.unsafe_ptr())
+            % align_of[SIMD[dtype, simd_width], target=ctx.target]()
+            == 0
+            and Int(output.dynamic_stride(0)) % simd_width == 0
+            and Int(output.dynamic_stride(1)) % simd_width == 0
+        )
+        if aligned_stores:
+            elementwise[
+                simd_width,
+                _trace_description="kv_cache_gather_rows_ragged",
+            ](copy_row_aligned, Coord(num_rows, num_slots, head_dim), ctx)
+        else:
+            elementwise[
+                simd_width,
+                _trace_description="kv_cache_gather_rows_ragged",
+            ](copy_row_unaligned, Coord(num_rows, num_slots, head_dim), ctx)
+    else:
+        elementwise[
+            simd_width,
+            _trace_description="kv_cache_gather_rows_ragged",
+        ](copy_row_unaligned, Coord(num_rows, num_slots, head_dim), ctx)
 
 
 # ===-----------------------------------------------------------------------===#
