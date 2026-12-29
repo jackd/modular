@@ -25,7 +25,10 @@ from testdata.fused_qk_rope_goldens import (
 
 
 def _test_rope_ragged_gpu_impl[
-    rope_dim: Int, dtype: DType, has_position_ids: Bool
+    rope_dim: Int,
+    dtype: DType,
+    has_position_ids: Bool,
+    unaligned_offset: Int = 0,
 ](ctx: DeviceContext) raises -> None:
     """Verifies rope_ragged GPU kernel against golden values computed with PyTorch.
     """
@@ -49,10 +52,10 @@ def _test_rope_ragged_gpu_impl[
     # ===== Step 1: Create all buffers =====
     # Query tensor buffers
     var q_host_buffer = ctx.enqueue_create_host_buffer[dtype](
-        q_layout.static_product
+        q_layout.static_product + unaligned_offset
     )
     var q_device_buffer = ctx.enqueue_create_buffer[dtype](
-        q_layout.static_product
+        q_layout.static_product + unaligned_offset
     )
 
     # Input row offsets buffers
@@ -73,10 +76,10 @@ def _test_rope_ragged_gpu_impl[
 
     # Frequency table buffers
     var freqs_cis_host_buffer = ctx.enqueue_create_host_buffer[dtype](
-        freqs_cis_layout.static_product
+        freqs_cis_layout.static_product + unaligned_offset
     )
     var freqs_cis_device_buffer = ctx.enqueue_create_buffer[dtype](
-        freqs_cis_layout.static_product
+        freqs_cis_layout.static_product + unaligned_offset
     )
 
     # Position ids buffers
@@ -102,7 +105,7 @@ def _test_rope_ragged_gpu_impl[
     # Fill query tensor
     var q_buffer = q_input[dtype]()
     for i in range(len(q_buffer)):
-        q_host_buffer[i] = q_buffer[i]
+        q_host_buffer[unaligned_offset + i] = q_buffer[i]
 
     # Fill input row offsets: [0, seq_len, 2*seq_len] = [0, 3, 6]
     for i in range(batch_size):
@@ -122,7 +125,7 @@ def _test_rope_ragged_gpu_impl[
                 seq_idx * head_dim + (head_dim - rope_dim) + rope_idx
             )
             freqs_cis_host_buffer[
-                seq_idx * rope_dim + rope_idx
+                unaligned_offset + seq_idx * rope_dim + rope_idx
             ] = freqs_cis_table_buffer[buffer_offset]
 
     # Fill explicit position ids
@@ -143,7 +146,9 @@ def _test_rope_ragged_gpu_impl[
     ctx.synchronize()
 
     # ===== Step 4: Create TileTensor views =====
-    var q_device_tensor = TileTensor(q_device_buffer, q_layout)
+    var q_device_tensor = TileTensor(
+        q_device_buffer.unsafe_ptr().unsafe_offset(unaligned_offset), q_layout
+    )
     var input_row_offsets_device_tensor = TileTensor(
         input_row_offsets_device_buffer, input_row_offsets_layout
     )
@@ -151,7 +156,8 @@ def _test_rope_ragged_gpu_impl[
         start_pos_device_buffer, start_pos_layout
     )
     var freqs_cis_device_tensor = TileTensor(
-        freqs_cis_device_buffer, freqs_cis_layout
+        freqs_cis_device_buffer.unsafe_ptr().unsafe_offset(unaligned_offset),
+        freqs_cis_layout,
     )
     var position_ids_device_tensor_static = TileTensor(
         position_ids_device_buffer, position_ids_layout
@@ -202,6 +208,11 @@ def _test_rope_ragged_gpu_impl[
     # Copy results back to host for validation
     ctx.enqueue_copy(q_out_host_buffer, q_out_device_buffer)
     ctx.synchronize()
+    _ = q_device_buffer
+    _ = freqs_cis_device_buffer
+    _ = input_row_offsets_device_buffer
+    _ = start_pos_device_buffer
+    _ = position_ids_device_buffer
 
     # Create expected output for validation using HostBuffer
     var expected_q_out_host_buffer = ctx.enqueue_create_host_buffer[dtype](
@@ -249,7 +260,10 @@ def _test_rope_ragged_gpu_impl[
                             base_offset : base_offset + unroped_len
                         ],
                         q_host_buffer.as_span()[
-                            base_offset : base_offset + unroped_len
+                            unaligned_offset
+                            + base_offset : unaligned_offset
+                            + base_offset
+                            + unroped_len
                         ],
                         atol=1e-4,
                     )
@@ -488,6 +502,10 @@ def execute_rope_ragged_gpu(ctx: DeviceContext) raises -> None:
 
     # partial RoPE over the leading columns of each head
     test_rope_ragged_gpu_rope_first[4, DType.float32](ctx)
+
+    # Unaligned input views exercising the aligned_loads == False fallback
+    _test_rope_ragged_gpu_impl[8, DType.float32, False, unaligned_offset=1](ctx)
+    _test_rope_ragged_gpu_impl[4, DType.float32, False, unaligned_offset=1](ctx)
 
 
 def main() raises:

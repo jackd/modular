@@ -213,25 +213,11 @@ def rope_ragged[
     comptime target_simd_width = simd_width_of[dtype, target=context.target]()
     comptime kernel_simd_width = gcd(target_simd_width, rope_dim)
 
-    # Each access starts at a multiple of the width, so vector loads are
-    # aligned exactly when every row of `x` and `freqs_cis` starts at a whole
-    # vector. Views into a larger buffer need not.
-    var aligned_loads = (
-        head_size % kernel_simd_width == 0
-        and x.unsafe_ptr().is_aligned_to[
-            .of[SIMD[dtype, kernel_simd_width]]()
-        ]()
-        and Int(x.dynamic_stride(0)) % kernel_simd_width == 0
-        and Int(x.dynamic_stride(1)) % kernel_simd_width == 0
-        and freqs_cis.unsafe_ptr().is_aligned_to[
-            .of[SIMD[freq_dtype, kernel_simd_width]]()
-        ]()
-        and Int(freqs_cis.dynamic_stride(0)) % kernel_simd_width == 0
-    )
-
     @inline(.always)
     @__allow_legacy_any_origin_fields
-    def rope_fn[width: Int, alignment: Int = 1](idx_arg: Coord) {var}:
+    def rope_fn_impl[
+        aligned: Bool, width: Int, alignment: Int = 1
+    ](idx_arg: Coord) {var}:
         comptime assert idx_arg.rank == 3, "Invalid rank passed to rope kernel"
         comptime assert freqs_cis.flat_rank >= 2
 
@@ -255,18 +241,13 @@ def rope_ragged[
                 # Pass-through columns are a copy.
                 if is_unroped_region:
                     var idx_dyn = idx_arg.make_dynamic[.int64]()
-                    if aligned_loads:
-                        output_fn[alignment=alignment](
-                            idx_dyn,
-                            x.load[
-                                width=width,
-                                alignment=align_of[SIMD[dtype, width]](),
-                            ](idx_dyn),
-                        )
-                    else:
-                        output_fn[alignment=alignment](
-                            idx_dyn, x.load[width=width, alignment=1](idx_dyn)
-                        )
+                    comptime x_align = align_of[
+                        SIMD[dtype, width]
+                    ]() if aligned else 1
+                    output_fn[alignment=alignment](
+                        idx_dyn,
+                        x.load[width=width, alignment=x_align](idx_dyn),
+                    )
                     return
 
             var f_c_temp = get_identity_rope_coeff[width, freq_dtype]()
@@ -312,24 +293,28 @@ def rope_ragged[
                         head_dim_idx - freq_col_offset
                     ),
                 )
-                if aligned_loads:
-                    f_c_temp = freqs_cis.load[
-                        width=width,
-                        alignment=align_of[SIMD[freq_dtype, width]](),
-                    ](f_idx)
-                else:
-                    f_c_temp = freqs_cis.load[width=width, alignment=1](f_idx)
-            if aligned_loads:
-                apply_rope[
-                    interleaved=interleaved,
-                    alignment=alignment,
-                    aligned_loads=True,
-                ](x, idx_arg, f_c_temp, output_fn)
-            else:
-                apply_rope[
-                    interleaved=interleaved,
-                    alignment=alignment,
-                ](x, idx_arg, f_c_temp, output_fn)
+                comptime freq_align = align_of[
+                    SIMD[freq_dtype, width]
+                ]() if aligned else 1
+                f_c_temp = freqs_cis.load[
+                    width=width,
+                    alignment=freq_align,
+                ](f_idx)
+            apply_rope[
+                interleaved=interleaved,
+                alignment=alignment,
+                aligned_loads=aligned,
+            ](x, idx_arg, f_c_temp, output_fn)
+
+    @inline(.always)
+    @__allow_legacy_any_origin_fields
+    def rope_fn_aligned[width: Int, alignment: Int = 1](idx_arg: Coord) {var}:
+        rope_fn_impl[True, width, alignment](idx_arg)
+
+    @inline(.always)
+    @__allow_legacy_any_origin_fields
+    def rope_fn_unaligned[width: Int, alignment: Int = 1](idx_arg: Coord) {var}:
+        rope_fn_impl[False, width, alignment](idx_arg)
 
     comptime if case .some(sections) = mrope_section:
         comptime for i in range(len(sections)):
@@ -345,7 +330,42 @@ def rope_ragged[
         " of your target hardware."
     )
 
-    elementwise[
-        simd_width=kernel_simd_width,
-        _trace_description="rope",
-    ](rope_fn, x.layout.shape_coord(), context)
+    comptime if head_size % kernel_simd_width == 0:
+        # Each access starts at a multiple of the width, so vector loads are
+        # aligned exactly when every row of `x` and `freqs_cis` starts at a
+        # whole vector. Views into a larger buffer need not.
+        var aligned_loads = (
+            x.unsafe_ptr().is_aligned_to[
+                .of_bytes[
+                    align_of[
+                        SIMD[dtype, kernel_simd_width], target=context.target
+                    ]()
+                ]()
+            ]()
+            and Int(x.dynamic_stride(0)) % kernel_simd_width == 0
+            and Int(x.dynamic_stride(1)) % kernel_simd_width == 0
+            and freqs_cis.unsafe_ptr().is_aligned_to[
+                .of_bytes[
+                    align_of[
+                        SIMD[freq_dtype, kernel_simd_width],
+                        target=context.target,
+                    ]()
+                ]()
+            ]()
+            and Int(freqs_cis.dynamic_stride(0)) % kernel_simd_width == 0
+        )
+        if aligned_loads:
+            elementwise[
+                simd_width=kernel_simd_width,
+                _trace_description="rope",
+            ](rope_fn_aligned, x.layout.shape_coord(), context)
+        else:
+            elementwise[
+                simd_width=kernel_simd_width,
+                _trace_description="rope",
+            ](rope_fn_unaligned, x.layout.shape_coord(), context)
+    else:
+        elementwise[
+            simd_width=kernel_simd_width,
+            _trace_description="rope",
+        ](rope_fn_unaligned, x.layout.shape_coord(), context)
