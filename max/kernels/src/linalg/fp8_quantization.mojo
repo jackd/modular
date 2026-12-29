@@ -131,12 +131,13 @@ def quantize_static_scaled_fp8[
         DType.float8_e4m3fnuz,
     ), "output dtype should be float8_e4m3fn or float8_e4m3fnuz"
 
+    var inversed_scale: Float32 = 1.0 / scale
+
     @inline(.always)
     def scaled_fp8_quant[width: Int, alignment: Int = 1](idx: Coord) {var}:
         comptime assert idx.rank == 2, "rank should be equal to 2"
 
         var in_vec_f32 = in_tensor.load[width](idx).cast[.float32]()
-        var inversed_scale: Float32 = 1.0 / scale
         out_tensor.store(
             idx,
             fp8_quantize[out_dtype, use_clamp=True](in_vec_f32, inversed_scale),
