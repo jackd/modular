@@ -37,8 +37,44 @@ from std.math.uutils import ufloordiv
 from std.utils.static_tuple import StaticTuple
 
 from max.gpu import barrier, syncwarp
-from max.gpu import WARP_SIZE, lane_id, thread_idx, warp_id
+from max.gpu import WARP_SIZE, block_dim, lane_id, thread_idx, warp_id
 from max.gpu.primitives import warp
+
+
+@inline(.always)
+def _assert_block_dim[
+    block_dim_x: Int,
+    block_dim_y: Int = 1,
+    block_dim_z: Int = 1,
+]():
+    """Verifies that runtime launch `block_dim` matches compile-time dimensions.
+
+    Parameters:
+        block_dim_x: Expected number of threads along the X dimension.
+        block_dim_y: Expected number of threads along the Y dimension (defaults
+            to 1).
+        block_dim_z: Expected number of threads along the Z dimension (defaults
+            to 1).
+    """
+    debug_assert(
+        block_dim.x == block_dim_x
+        and block_dim.y == block_dim_y
+        and block_dim.z == block_dim_z,
+        "block primitive launch dimensions (",
+        block_dim.x,
+        ", ",
+        block_dim.y,
+        ", ",
+        block_dim.z,
+        ") do not match compile-time parameters (",
+        block_dim_x,
+        ", ",
+        block_dim_y,
+        ", ",
+        block_dim_z,
+        ")",
+    )
+
 
 # ===-----------------------------------------------------------------------===#
 # Block Reduction Core
@@ -197,6 +233,13 @@ def _block_reduce[
         A `StaticTuple` of reduced values. If broadcast is True, each thread
         in the block will receive the reduced values. Otherwise, only the first
         thread will have the complete results.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     comptime block_size = block_dim_x * block_dim_y * block_dim_z
     comptime assert (
@@ -205,6 +248,7 @@ def _block_reduce[
     comptime assert (
         block_size % WARP_SIZE == 0
     ), "Block size must be a multiple of warp size"
+    _assert_block_dim[block_dim_x, block_dim_y, block_dim_z]()
 
     # Compute linearized thread and warp IDs for multi-dimensional blocks.
     # For 1D blocks (block_dim_y=1, block_dim_z=1) this reduces to
@@ -294,6 +338,13 @@ def _block_reduce[
         The reduced value. If broadcast is True, each thread in the block will
         receive the reduced value. Otherwise, only the first thread will have
         the complete result.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
 
     @inline(.always)
@@ -349,6 +400,12 @@ def sum[
     Returns:
         If broadcast is True, each thread in the block will receive the final
         sum. Otherwise, only the first thread will have the complete sum.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_size, 1, 1)`. The check runs in debug
+        builds (unless `-D ASSERT=none`) and with `-D ASSERT=all`;
+        `-D ASSERT=warn` only prints. Metal disables runtime assertions.
     """
 
     return _block_reduce[
@@ -389,6 +446,13 @@ def sum[
     Returns:
         If broadcast is True, each thread in the block will receive the final
         sum. Otherwise, only the first thread will have the complete sum.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     return _block_reduce[
         block_dim_x,
@@ -434,6 +498,12 @@ def max[
         If broadcast is True, each thread in the block will receive the maximum
         value across the entire block. Otherwise, only the first thread will
         have the complete result.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_size, 1, 1)`. The check runs in debug
+        builds (unless `-D ASSERT=none`) and with `-D ASSERT=all`;
+        `-D ASSERT=warn` only prints. Metal disables runtime assertions.
     """
 
     return _block_reduce[
@@ -476,6 +546,13 @@ def max[
         If broadcast is True, each thread in the block will receive the maximum
         value across the entire block. Otherwise, only the first thread will
         have the complete result.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     return _block_reduce[
         block_dim_x,
@@ -520,6 +597,12 @@ def min[
         If broadcast is True, each thread in the block will receive the minimum
         value across the entire block. Otherwise, only the first thread will
         have the complete result.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_size, 1, 1)`. The check runs in debug
+        builds (unless `-D ASSERT=none`) and with `-D ASSERT=all`;
+        `-D ASSERT=warn` only prints. Metal disables runtime assertions.
     """
 
     return _block_reduce[
@@ -561,6 +644,13 @@ def min[
         If broadcast is True, each thread in the block will receive the minimum
         value across the entire block. Otherwise, only the first thread will
         have the complete result.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     return _block_reduce[
         block_dim_x,
@@ -598,6 +688,12 @@ def broadcast[
     Returns:
         A SIMD value where all threads contain a copy of the input value from
         the source thread.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_size, 1, 1)`. The check runs in debug
+        builds (unless `-D ASSERT=none`) and with `-D ASSERT=all`;
+        `-D ASSERT=warn` only prints. Metal disables runtime assertions.
     """
     comptime assert (
         block_size >= WARP_SIZE
@@ -605,6 +701,7 @@ def broadcast[
     comptime assert (
         block_size % WARP_SIZE == 0
     ), "Block size must be a multiple of warp size"
+    _assert_block_dim[block_size]()
 
     comptime if block_size == WARP_SIZE:
         # Single warp - use warp shuffle for better performance
@@ -655,6 +752,13 @@ def broadcast[
     Returns:
         A SIMD value where all threads contain a copy of the input value from
         the source thread.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     comptime block_size = block_dim_x * block_dim_y * block_dim_z
     comptime assert (
@@ -663,6 +767,7 @@ def broadcast[
     comptime assert (
         block_size % WARP_SIZE == 0
     ), "Block size must be a multiple of warp size"
+    _assert_block_dim[block_dim_x, block_dim_y, block_dim_z]()
 
     comptime if block_size == WARP_SIZE:
         return warp.broadcast(val)
@@ -775,7 +880,14 @@ def prefix_sum[
     Returns:
         A Scalar value containing the result of the scan operation for each
         thread.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_size, 1, 1)`. The check runs in debug
+        builds (unless `-D ASSERT=none`) and with `-D ASSERT=all`;
+        `-D ASSERT=warn` only prints. Metal disables runtime assertions.
     """
+    _assert_block_dim[block_size]()
     return _prefix_sum[block_size=block_size, exclusive=exclusive](
         val, wid=warp_id()
     )
@@ -810,8 +922,16 @@ def prefix_sum[
     Returns:
         A Scalar value containing the result of the scan operation for each
         thread.
+
+    Preconditions:
+        The kernel launch dimensions (`block_dim.x`, `block_dim.y`,
+        `block_dim.z`) must equal `(block_dim_x, block_dim_y, block_dim_z)`.
+        The check runs in debug builds (unless `-D ASSERT=none`) and with
+        `-D ASSERT=all`; `-D ASSERT=warn` only prints. Metal disables runtime
+        assertions.
     """
     comptime block_size = block_dim_x * block_dim_y * block_dim_z
+    _assert_block_dim[block_dim_x, block_dim_y, block_dim_z]()
     var linear_tid = (
         thread_idx.x
         + thread_idx.y * block_dim_x
